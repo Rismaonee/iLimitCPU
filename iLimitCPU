@@ -1,0 +1,574 @@
+#!/bin/bash
+# ═══════════════════════════════════════════════════════════════
+# iLimitCPU v2 — made by drx
+# CPU throttler. SIGSTOP/SIGCONT cycle to cap any process.
+# No dependencies except fzf (optional: osascript for notify).
+# Repo: https://github.com/Rismaonee/iLimitCPU
+# ═══════════════════════════════════════════════════════════════
+set -o pipefail
+
+# ── Palette ───────────────────────────────────────────────────
+RED='\033[0;31m';    LRED='\033[1;31m'
+GREEN='\033[0;32m';  LGREEN='\033[1;32m'
+YELLOW='\033[1;33m'; BLUE='\033[0;34m';  LBLUE='\033[1;34m'
+CYAN='\033[0;36m';   MAGENTA='\033[0;35m'
+NC='\033[0m';        BOLD='\033[1m';     DIM='\033[2m'
+SCRIPT="${0##*/}"
+VERSION="2.0.0"
+
+# ── Paths ─────────────────────────────────────────────────────
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/iLimitCPU"
+PRESET_DIR="$CONFIG_DIR/presets"
+PIDFILE_DIR="${TMPDIR:-/tmp}/iLimitCPU-pids"
+HISTORY_FILE="$CONFIG_DIR/history.log"
+mkdir -p "$CONFIG_DIR" "$PRESET_DIR" "$PIDFILE_DIR"
+
+# ── Cleanup stale PID files from dead throttle procs ──────────
+cleanup_stale() {
+  for f in "$PIDFILE_DIR"/*; do
+    [ -f "$f" ] || continue
+    [[ "$f" == */throttle-*.pid ]] && continue
+    IFS=':' read -r saved_pid _ __ <<< "$(cat "$f" 2>/dev/null)"
+    if ! kill -0 "$saved_pid" 2>/dev/null; then
+      rm -f "$f" "$PIDFILE_DIR/throttle-$saved_pid.pid" 2>/dev/null
+    fi
+  done
+}
+cleanup_stale
+
+# ── Help ──────────────────────────────────────────────────────
+usage() {
+  cat <<EOF
+${BOLD}iLimitCPU v${VERSION}${NC} — CPU throttler for macOS/Linux
+
+${BOLD}USAGE${NC}
+  ${CYAN}iLimitCPU${NC}                          interactive picker (fzf)
+  ${CYAN}iLimitCPU${NC} ${BOLD}<app> <limit>${NC}             quick-mode: cap app right away
+  ${CYAN}iLimitCPU${NC} ${BOLD}-d 30m <app> <limit>${NC}     temporary cap (s/m/h suffixes)
+  ${CYAN}iLimitCPU${NC} ${BOLD}--top${NC}                     show top CPU consumers
+  ${CYAN}iLimitCPU${NC} ${BOLD}--list${NC}                    show active limits
+  ${CYAN}iLimitCPU${NC} ${BOLD}--stop <app>${NC}              remove limit from app
+  ${CYAN}iLimitCPU${NC} ${BOLD}--stop-all${NC}                remove ALL limits
+  ${CYAN}iLimitCPU${NC} ${BOLD}--save <name>${NC}             save current limits as preset
+  ${CYAN}iLimitCPU${NC} ${BOLD}--load <name>${NC}             restore a saved preset
+  ${CYAN}iLimitCPU${NC} ${BOLD}--presets${NC}                 list saved presets
+  ${CYAN}iLimitCPU${NC} ${BOLD}--watch${NC}                   live monitor active limits
+  ${CYAN}iLimitCPU${NC} ${BOLD}--notify${NC}                  send macOS notification on cap
+
+${BOLD}FLAGS${NC}
+  ${BOLD}-d, --duration${NC} DUR     auto-remove after DUR (e.g. 30m, 2h, 90s)
+  ${BOLD}-n, --notify${NC}           fire a notification when cap is applied
+  ${BOLD}-q, --quiet${NC}            suppress output (for scripting)
+  ${BOLD}-h, --help${NC}             this help
+  ${BOLD}-v, --version${NC}          print version
+
+${BOLD}EXAMPLES${NC}
+  iLimitCPU                          # pick app + limit interactively
+  iLimitCPU Chrome 30                # cap all Chrome processes at 30%
+  iLimitCPU -d 2h node 50            # cap node at 50% for 2 hours
+  iLimitCPU -n "Google Chrome" 25    # cap + notify
+  iLimitCPU --save dev-env           # snapshot active limits
+  iLimitCPU --load dev-env           # restore later
+EOF
+  exit 0
+}
+
+# ── Notify ────────────────────────────────────────────────────
+notify() {
+  local title="$1" body="$2"
+  if command -v osascript &>/dev/null; then
+    osascript -e "display notification \"$body\" with title \"$title\" sound name \"Pop\"" 2>/dev/null || true
+  fi
+}
+
+# ── Duration parser ───────────────────────────────────────────
+parse_duration() {
+  # returns seconds
+  local d="$1"
+  local num=${d//[!0-9]/}
+  [[ -z "$num" ]] && echo "0" && return
+  if   [[ "$d" == *s ]]; then echo "$num"
+  elif [[ "$d" == *m ]]; then echo $((num * 60))
+  elif [[ "$d" == *h ]]; then echo $((num * 3600))
+  else echo "$num"  # bare number = seconds
+  fi
+}
+
+format_duration() {
+  local s=$1
+  if   [ "$s" -ge 3600 ]; then echo "$((s/3600))h$(((s%3600)/60))m"
+  elif [ "$s" -ge 60 ];   then echo "$((s/60))m$((s%60))s"
+  else echo "${s}s"
+  fi
+}
+
+# ── Log ───────────────────────────────────────────────────────
+log_event() {
+  echo "[$(date -Iseconds)] $1" >> "$HISTORY_FILE"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# THE ENGINE — SIGSTOP/SIGCONT cycle (unchanged core)
+# ═══════════════════════════════════════════════════════════════
+throttle() {
+  local pid=$1 limit=$2
+  local run_ms=$limit sleep_ms=$((100 - limit))
+
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$limit" -ge 100 ]; then
+      sleep 10; continue
+    fi
+
+    kill -CONT "$pid" 2>/dev/null || break
+    perl -MTime::HiRes -e "Time::HiRes::usleep(${run_ms} * 1000)" 2>/dev/null || \
+      python3 -c "import time; time.sleep(${run_ms}/1000)" 2>/dev/null
+
+    kill -STOP "$pid" 2>/dev/null || break
+    perl -MTime::HiRes -e "Time::HiRes::usleep(${sleep_ms} * 1000)" 2>/dev/null || \
+      python3 -c "import time; time.sleep(${sleep_ms}/1000)" 2>/dev/null
+  done
+}
+
+# ═══════════════════════════════════════════════════════════════
+# APPLY LIMITS (shared by interactive + quick mode)
+# ═══════════════════════════════════════════════════════════════
+apply_limit() {
+  local app_name="$1" limit="$2" duration_sec="$3" do_notify="$4" quiet="$5"
+  local app_pids count=0
+
+  # Resolve PIDs for app name (case-insensitive, matches command name)
+  app_pids=$(ps auxr 2>/dev/null | awk -v tgt="$app_name" '
+    NR>1 {
+      comm=$11; sub(/.*\//,"",comm)
+      if(tolower(comm) ~ tolower(tgt) || tolower($0) ~ tolower(tgt)) {
+        if(!seen[$2]++) print $2
+      }
+    }')
+
+  if [ -z "$app_pids" ]; then
+    [ "$quiet" != "1" ] && echo -e "  ${YELLOW}⚠  no processes found matching \"$app_name\"${NC}"
+    return 1
+  fi
+
+  mkdir -p "$PIDFILE_DIR"
+
+  for pid in $app_pids; do
+    pname=$(ps -p "$pid" -o comm= 2>/dev/null || echo "unknown")
+    local cpu_now
+    cpu_now=$(ps -p "$pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "?")
+
+    # Kill any existing throttle on this PID
+    if [ -f "$PIDFILE_DIR/throttle-$pid.pid" ]; then
+      kill "$(cat "$PIDFILE_DIR/throttle-$pid.pid")" 2>/dev/null || true
+      rm -f "$PIDFILE_DIR/throttle-$pid.pid"
+    fi
+    kill -CONT "$pid" 2>/dev/null || true
+
+    if [ "$limit" -ge 100 ]; then
+      rm -f "$PIDFILE_DIR/$pid"
+      [ "$quiet" != "1" ] && echo -e "  ${GREEN}✓${NC} $pname (${DIM}$pid${NC}) ${DIM}— unlimited${NC}"
+    else
+      throttle "$pid" "$limit" &
+      local t_pid=$!
+      local until_ts="permanent"
+      [ -n "$duration_sec" ] && [ "$duration_sec" -gt 0 ] && until_ts=$(( $(date +%s) + duration_sec ))
+      echo "$pid:$limit:$app_name:$until_ts:$(date +%s)" > "$PIDFILE_DIR/$pid"
+      echo "$t_pid" > "$PIDFILE_DIR/throttle-$pid.pid"
+      local dur_str=""
+      [ -n "$duration_sec" ] && [ "$duration_sec" -gt 0 ] && dur_str=" ${DIM}for${NC} $(format_duration "$duration_sec")"
+      [ "$quiet" != "1" ] && echo -e "  ${GREEN}✓${NC} $pname (${DIM}$pid${NC}) ${DIM}→${NC} ${YELLOW}${limit}%${NC} cap${dur_str}"
+    fi
+    count=$((count + 1))
+  done
+
+  [ "$quiet" != "1" ] && echo -e "  ${DIM}— ${BOLD}$count${NC} process(es) capped${NC}"
+
+  log_event "cap: app=$app_name limit=${limit}% pids=$count dur=${duration_sec:-permanent}"
+
+  if [ "$do_notify" = "1" ]; then
+    local body="capped at ${limit}%"
+    [ -n "$duration_sec" ] && [ "$duration_sec" -gt 0 ] && body="$body for $(format_duration "$duration_sec")"
+    notify "iLimitCPU · $app_name" "$body"
+  fi
+
+  # Duration timer: auto-remove after duration
+  if [ -n "$duration_sec" ] && [ "$duration_sec" -gt 0 ]; then
+    (
+      sleep "$duration_sec"
+      "$0" --stop "$app_name" --quiet 2>/dev/null
+    ) &
+  fi
+
+  return 0
+}
+
+# ═══════════════════════════════════════════════════════════════
+# COMMANDS
+# ═══════════════════════════════════════════════════════════════
+
+# ── top ───────────────────────────────────────────────────────
+cmd_top() {
+  echo ""
+  printf "  ${BOLD}%-6s  %-28s  %6s  %6s  %s${NC}\n" "PID" "PROCESS" "CPU%" "MEM%" "COMMAND"
+  echo "  ${DIM}──────  ────────────────────────────  ──────  ──────  ───────${NC}"
+  ps auxr 2>/dev/null | awk -v d="$DIM" -v b="$BOLD" -v y="$YELLOW" -v r="$LRED" -v n="$NC" '
+    NR>1 && $1!="root" {
+      comm=$11; sub(/.*\//,"",comm)
+      cpu=$3; mem=$4
+      if(cpu>0.5) {
+        color = (cpu>80 ? r : cpu>40 ? y : "")
+        printf "  %-6s  %-28s  %s%5.1f%%%s  %5.1f%%  %s\n", $2, comm, color, cpu, n, mem, $11
+      }
+    }' | sort -k3 -rn | head -30
+  echo ""
+}
+
+# ── list ──────────────────────────────────────────────────────
+cmd_list() {
+  cleanup_stale
+
+  local active=0
+  for f in "$PIDFILE_DIR"/*; do
+    [ -f "$f" ] || continue
+    [[ "$f" == */throttle-*.pid ]] && continue
+    active=1
+  done
+
+  if [ "$active" -eq 0 ]; then
+    echo -e "\n  ${DIM}No active CPU limits.${NC}\n"
+    return
+  fi
+
+  echo ""
+  printf "  ${BOLD}%-7s  %-20s  %6s  %6s  %10s  %s${NC}\n" "PID" "PROCESS" "CPU%" "LIMIT" "REMAINING" ""
+  echo "  ${DIM}───────  ────────────────────  ──────  ──────  ──────────${NC}"
+
+  for f in "$PIDFILE_DIR"/*; do
+    [ -f "$f" ] || continue
+    [[ "$f" == */throttle-*.pid ]] && continue
+
+    IFS=':' read -r saved_pid saved_limit app_name until_ts started_ts <<< "$(cat "$f" 2>/dev/null)"
+    pname=$(ps -p "$saved_pid" -o comm= 2>/dev/null || echo "dead")
+    cpu_now=$(ps -p "$saved_pid" -o %cpu= 2>/dev/null | tr -d ' ' || echo "—")
+
+    local remain="permanent"
+    if [ "$until_ts" != "permanent" ] && [ -n "$until_ts" ] && [ "$until_ts" -gt 0 ] 2>/dev/null; then
+      local now_ts left
+      now_ts=$(date +%s)
+      left=$((until_ts - now_ts))
+      if [ "$left" -le 0 ]; then
+        remain="${DIM}expired${NC}"
+      else
+        remain="$(format_duration "$left")"
+      fi
+    fi
+
+    local status_icon="${GREEN}●${NC}"
+    [ "$pname" = "dead" ] && status_icon="${RED}✕${NC}"
+
+    printf "  %-7s  %-20s  %5s%%  ${YELLOW}%4s%%${NC}  %10s  %s\n" \
+      "$saved_pid" "${pname:0:20}" "$cpu_now" "$saved_limit" "$remain" "$status_icon"
+  done
+
+  echo ""
+  echo -e "  ${CYAN}$SCRIPT --stop-all${NC} to reset   ${CYAN}$SCRIPT --watch${NC} to monitor"
+  echo ""
+}
+
+# ── stop ──────────────────────────────────────────────────────
+cmd_stop() {
+  local target="$1" quiet="$2"
+  local found=0
+
+  if [ -d "$PIDFILE_DIR" ]; then
+    for f in "$PIDFILE_DIR"/*; do
+      [ -f "$f" ] || continue
+      [[ "$f" == */throttle-*.pid ]] && continue
+      IFS=':' read -r saved_pid saved_limit app_name _ <<< "$(cat "$f" 2>/dev/null)"
+      if echo "$app_name" | grep -qi "$target"; then
+        kill -CONT "$saved_pid" 2>/dev/null || true
+        kill "$(cat "$PIDFILE_DIR/throttle-$saved_pid.pid" 2>/dev/null)" 2>/dev/null || true
+        rm -f "$f" "$PIDFILE_DIR/throttle-$saved_pid.pid"
+        [ "$quiet" != "1" ] && echo -e "${GREEN}✓${NC} cap removed from ${BOLD}$app_name${NC} (PID $saved_pid)"
+        log_event "uncap: app=$app_name pid=$saved_pid"
+        found=1
+      fi
+    done
+  fi
+  [ "$found" -eq 0 ] && [ "$quiet" != "1" ] && echo -e "${YELLOW}No active cap found for \"$target\".${NC}"
+  return $found
+}
+
+# ── stop-all ──────────────────────────────────────────────────
+cmd_stop_all() {
+  if [ -d "$PIDFILE_DIR" ]; then
+    for f in "$PIDFILE_DIR"/*; do
+      [ -f "$f" ] || continue
+      [[ "$f" == */throttle-*.pid ]] && continue
+      IFS=':' read -r saved_pid _ __ <<< "$(cat "$f" 2>/dev/null)"
+      kill -CONT "$saved_pid" 2>/dev/null || true
+      rm -f "$f" "$PIDFILE_DIR/throttle-$saved_pid.pid" 2>/dev/null
+    done
+  fi
+  pkill -f "[i]LimitCPU-throttle" 2>/dev/null || true
+  # Also kill any sleep timers we spawned
+  pkill -f "[i]LimitCPU.*--stop.*--quiet" 2>/dev/null || true
+  echo -e "${GREEN}✓${NC} all caps removed, all processes unpaused"
+  log_event "uncap: all"
+}
+
+# ── save ──────────────────────────────────────────────────────
+cmd_save() {
+  local name="$1"
+  local dest="$PRESET_DIR/$name"
+  [ -z "$name" ] && echo -e "${RED}Usage: $SCRIPT --save <name>${NC}" && exit 1
+
+  > "$dest"
+  local count=0
+  for f in "$PIDFILE_DIR"/*; do
+    [ -f "$f" ] || continue
+    [[ "$f" == */throttle-*.pid ]] && continue
+    IFS=':' read -r _ saved_limit app_name _ __ <<< "$(cat "$f" 2>/dev/null)"
+    echo "$app_name:$saved_limit" >> "$dest"
+    count=$((count + 1))
+  done
+
+  if [ "$count" -eq 0 ]; then
+    echo -e "${YELLOW}No active limits to save.${NC}"
+    rm -f "$dest"
+  else
+    echo -e "${GREEN}✓${NC} saved preset ${BOLD}$name${NC} ($count rules)"
+    log_event "preset-save: $name ($count rules)"
+  fi
+}
+
+# ── load ──────────────────────────────────────────────────────
+cmd_load() {
+  local name="$1"
+  local src="$PRESET_DIR/$name"
+  [ -z "$name" ] && echo -e "${RED}Usage: $SCRIPT --load <name>${NC}" && exit 1
+  [ ! -f "$src" ] && echo -e "${RED}Preset \"$name\" not found.${NC}" && exit 1
+  [ "$NOTIFY" = "1" ] && local dn=1 || local dn=0
+
+  while IFS=':' read -r app limit; do
+    echo -e "  ${DIM}→ loading${NC} ${BOLD}$app${NC} @ ${YELLOW}${limit}%${NC}"
+    apply_limit "$app" "${limit// /}" "" "$dn" "0"
+  done < "$src"
+
+  echo -e "\n${GREEN}✓${NC} preset ${BOLD}$name${NC} restored"
+  log_event "preset-load: $name"
+}
+
+# ── presets list ──────────────────────────────────────────────
+cmd_presets() {
+  echo ""
+  if [ ! -d "$PRESET_DIR" ] || [ -z "$(ls -A "$PRESET_DIR" 2>/dev/null)" ]; then
+    echo -e "  ${DIM}No saved presets.${NC}"
+    echo -e "  Use ${CYAN}$SCRIPT --save <name>${NC} to create one.\n"
+    return
+  fi
+  echo -e "${BOLD}Saved presets:${NC}"
+  for p in "$PRESET_DIR"/*; do
+    [ -f "$p" ] || continue
+    local pname rules
+    pname=$(basename "$p")
+    rules=$(wc -l < "$p" | tr -d ' ')
+    echo -e "  ${CYAN}${pname}${NC} ${DIM}— $rules rule(s)${NC}"
+    while IFS=':' read -r app limit; do
+      echo -e "    ${DIM}├${NC} $app ${DIM}→${NC} ${YELLOW}${limit}%${NC}"
+    done < "$p"
+  done
+  echo ""
+}
+
+# ── watch ─────────────────────────────────────────────────────
+cmd_watch() {
+  local interval="${1:-3}"
+  echo -e "\n${BOLD}iLimitCPU watch${NC} — refreshing every ${interval}s (ctrl-c to exit)\n"
+
+  trap 'echo ""; exit 0' INT
+
+  while true; do
+    clear 2>/dev/null || printf '\033[2J\033[H'
+    cmd_list
+    echo -e "  ${DIM}next refresh in ${interval}s…  │  q to quit${NC}"
+    read -t "$interval" -n 1 key 2>/dev/null || true
+    [[ "$key" == "q" ]] && echo "" && break
+  done
+}
+
+# ═══════════════════════════════════════════════════════════════
+# PROCESS PICKER (for interactive mode)
+# ═══════════════════════════════════════════════════════════════
+
+# Returns process list with color-coded CPU + mem info
+pick_app_data() {
+  ps auxr 2>/dev/null | awk -v y="$YELLOW" -v r="$LRED" -v w="$DIM" -v n="$NC" '
+    NR>1 && $1!="root" && $1!="_windowserver" && $1!="_coreaudiod" && $1!="_driverkit" {
+      comm=$11; sub(/.*\//,"",comm)
+      if ($3 < 0.3) next
+      cpu[comm]+=$3
+      mem[comm]+=$4
+      if (!pids[comm]) pids[comm]=$2; else pids[comm]=pids[comm]" "$2
+    }
+    END {
+      for(a in cpu) {
+        c = (cpu[a]>80 ? r : cpu[a]>40 ? y : w)
+        printf "%s%5.1f%%%s  %s%5.1f%%%s  %s  %s\n", c, cpu[a], n, w, mem[a], n, a, pids[a]
+      }
+    }' | sort -k1 -rn | head -50
+}
+
+# ═══════════════════════════════════════════════════════════════
+# INTERACTIVE MODE
+# ═══════════════════════════════════════════════════════════════
+run_interactive() {
+  command -v fzf &>/dev/null || {
+    echo -e "${RED}fzf is required for interactive mode.${NC}"
+    echo -e "Install: ${CYAN}brew install fzf${NC}"
+    echo -e "Or use quick mode: ${CYAN}$SCRIPT <app> <limit>${NC}"
+    exit 1
+  }
+
+  # ── Step 1: Pick app ────────────────────────────────────────
+  local SELECTION
+  SELECTION=$(pick_app_data | fzf \
+    --header="╴ iLimitCPU — pick an app to throttle ╶" \
+    --header-first \
+    --prompt="app → " \
+    --height=28 \
+    --reverse \
+    --ansi \
+    --no-multi \
+    --preview="awk '{n=\$3; pids=\$4; gsub(/:/,\" \",pids); split(pids,a,\" \"); printf \"${BOLD}%s${NC}\n\n\",n; for(i in a){if(a[i]==\"\")continue; cmd=\"ps -p \"a[i]\" -o pid=,pcpu=,pmem=,etime=,comm= 2>/dev/null\"; cmd|getline l; if(l)printf \"  %s\n\",l; close(cmd)} }' <<< {}" \
+    --preview-window="right:38:border-left" \
+    --bind="ctrl-l:reload($0 --list 2>/dev/null | tail -n +3 | head -30 || echo 'no active limits')" \
+    --bind="ctrl-r:reload(${0} --top-pick-data 2>/dev/null)" \
+    --bind="ctrl-p:reload(${0} --preset-data 2>/dev/null)")
+
+  [ -z "$SELECTION" ] && echo "bye." && exit 0
+
+  local APP_NAME APP_PIDS APP_CPU
+  APP_NAME=$(echo "$SELECTION" | awk '{print $3}')
+  APP_PIDS=$(echo "$SELECTION" | awk '{print $4}')
+  APP_CPU=$(echo "$SELECTION" | awk '{print $1}' | tr -d '%')
+
+  # ── Step 2: Pick limit ──────────────────────────────────────
+  local LOWER
+  LOWER=$(printf "%.0f" "$(echo "$APP_CPU * 0.5" | bc 2>/dev/null || echo 25)")
+  [ "$LOWER" -lt 5 ] && LOWER=10
+
+  local CHOSEN
+  CHOSEN=$(printf "100%%  — no limit (let it run free)\n75%%\n50%%\n33%%\n25%%\n15%%\n10%%\n 5%%\nCustom…" | fzf \
+    --header="╴ cap for ${APP_NAME} (using ~${APP_CPU}% now) ╶" \
+    --header-first \
+    --prompt="limit → " \
+    --height=16 \
+    --reverse \
+    --no-multi \
+    --bind="ctrl-r:reload(echo '100%%  — no limit (let it run free)\n75%%\n50%%\n33%%\n25%%\n15%%\n10%%\n 5%%\nCustom…')")
+
+  [ -z "$CHOSEN" ] && echo "bye." && exit 0
+
+  local LIMIT
+  if [[ "$CHOSEN" == *"Custom"* ]]; then
+    echo -n "  enter cpu % (1-100): "
+    read -r CUSTOM
+    ! [[ "$CUSTOM" =~ ^[0-9]+$ ]] || [ "$CUSTOM" -lt 1 ] || [ "$CUSTOM" -gt 100 ] && \
+      echo -e "${RED}must be 1-100.${NC}" && exit 1
+    LIMIT="$CUSTOM"
+  elif [[ "$CHOSEN" == *"no limit"* ]]; then
+    LIMIT=100
+  else
+    LIMIT=$(echo "$CHOSEN" | awk '{print $1}' | tr -d '% ')
+  fi
+
+  # ── Step 3: Duration (optional) ─────────────────────────────
+  echo -ne "  ${DIM}duration? (enter to skip, e.g. 30m, 2h, 90s): ${NC}"
+  read -r DUR_INPUT
+  local DUR_SEC=""
+  if [ -n "$DUR_INPUT" ]; then
+    DUR_SEC=$(parse_duration "$DUR_INPUT")
+  fi
+
+  # ── Step 4: Apply ───────────────────────────────────────────
+  echo ""
+  apply_limit "$APP_NAME" "$LIMIT" "$DUR_SEC" "$NOTIFY" "0"
+
+  echo ""
+  echo -e "  ${CYAN}$SCRIPT --list${NC} to view   ${CYAN}$SCRIPT --watch${NC} to monitor   ${CYAN}$SCRIPT --stop-all${NC} to reset"
+  echo ""
+}
+
+# ═══════════════════════════════════════════════════════════════
+# MAIN DISPATCH
+# ═══════════════════════════════════════════════════════════════
+
+DURATION=""
+NOTIFY=0
+QUIET=0
+
+# Parse flags
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)         usage ;;
+    -v|--version)      echo "iLimitCPU v${VERSION}"; exit 0 ;;
+    -d|--duration)     DURATION="$2"; shift 2 ;;
+    -n|--notify)       NOTIFY=1; shift ;;
+    -q|--quiet)        QUIET=1; shift ;;
+
+    --top)             cmd_top; exit 0 ;;
+    --list|-l)         cmd_list; exit 0 ;;
+    --stop|-s)         cmd_stop "$2" "$QUIET"; exit $? ;;
+    --stop-all|-A)     cmd_stop_all; exit 0 ;;
+    --save)            cmd_save "$2"; exit 0 ;;
+    --load)            cmd_load "$2"; exit 0 ;;
+    --presets)         cmd_presets; exit 0 ;;
+    --watch|-w)        cmd_watch "${2:-3}"; exit 0 ;;
+
+    # Internal helpers (not shown in help, used by fzf binds)
+    --top-pick-data)   pick_app_data; exit 0 ;;
+    --preset-data)     ls "$PRESET_DIR" 2>/dev/null | while read p; do echo "preset: $p"; done; exit 0 ;;
+
+    --*) echo -e "${RED}Unknown flag: $1${NC}"; echo "Try: $SCRIPT --help"; exit 1 ;;
+    *)
+      # First positional: app name, second: limit
+      if [ -z "$APP_ARG" ]; then
+        APP_ARG="$1"
+      elif [ -z "$LIMIT_ARG" ]; then
+        LIMIT_ARG="$1"
+      else
+        echo -e "${RED}Too many arguments.${NC}"; echo "Try: $SCRIPT --help"; exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+# ── Route: quick mode or interactive ──────────────────────────
+if [ -n "$APP_ARG" ]; then
+  # Quick (non-interactive) mode
+  if [ -z "$LIMIT_ARG" ]; then
+    echo -e "${RED}Missing limit. Usage: $SCRIPT <app> <limit%>${NC}"
+    echo -e "Example: $SCRIPT Chrome 30"
+    exit 1
+  fi
+
+  if ! [[ "$LIMIT_ARG" =~ ^[0-9]+$ ]] || [ "$LIMIT_ARG" -lt 1 ] || [ "$LIMIT_ARG" -gt 100 ]; then
+    echo -e "${RED}Limit must be 1-100.${NC}"
+    exit 1
+  fi
+
+  DUR_SEC=""
+  if [ -n "$DURATION" ]; then
+    DUR_SEC=$(parse_duration "$DURATION")
+    if [ "$DUR_SEC" -eq 0 ]; then
+      echo -e "${RED}Invalid duration: $DURATION (use 30s, 5m, 2h)${NC}"
+      exit 1
+    fi
+  fi
+
+  apply_limit "$APP_ARG" "$LIMIT_ARG" "$DUR_SEC" "$NOTIFY" "$QUIET"
+else
+  run_interactive
+fi
